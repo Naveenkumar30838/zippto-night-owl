@@ -1,10 +1,12 @@
 """Rebuild all analysis artifacts from the original Zippto v1.1 directory."""
 
 import argparse
+import filecmp
 import hashlib
 import json
 import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import duckdb
 import numpy as np
@@ -17,7 +19,11 @@ SQL = ROOT / "sql"
 
 def model(folder):
     db = duckdb.connect()
-    db.execute("SET threads = 4")
+    # Stable aggregation order keeps repeated exports identical on the same machine.
+    db.execute("SET threads = 1")
+    # Let DuckDB spill large intermediates on low-memory development machines.
+    db.execute("SET memory_limit = '480MB'")
+    db.execute("SET preserve_insertion_order = false")
     hashes = {}
     for name, table in [
         ("orders", "raw_orders"),
@@ -42,11 +48,30 @@ def model(folder):
     return db, hashes
 
 
-def audit(db):
+def audit(db, out):
     def one(sql):
         return db.execute(sql).fetchone()[0]
 
     checks = {
+        "Missing event fields": """SELECT count(*) FROM raw_orders
+            WHERE order_id IS NULL OR customer_id IS NULL OR store_id IS NULL OR created_at IS NULL
+               OR source_system IS NULL OR status IS NULL OR gmv IS NULL OR is_test IS NULL""",
+        "Invalid event type": """SELECT count(*) FROM raw_orders
+            WHERE status NOT IN ('DELIVERED','REFUNDED','CANCELLED')
+               OR (status='REFUNDED')<>ends_with(order_id,'-R')""",
+        "Invalid rider cost schedule": """SELECT abs(24-count(*)) + abs(24-count(DISTINCT hour))
+            + count(*) FILTER (hour NOT BETWEEN 0 AND 23 OR rider_cost_per_order<0
+                               OR rider_cost_per_order IS NULL) FROM hourly""",
+        "Invalid cost sheet": """SELECT abs(1-count(*)) + count(*) FILTER (
+            gross_margin_on_goods NOT BETWEEN 0 AND 1 OR packaging_cost_per_order<0
+            OR night_store_cost_per_store_per_night_inr<0 OR gross_margin_on_goods IS NULL
+            OR packaging_cost_per_order IS NULL OR night_store_cost_per_store_per_night_inr IS NULL) FROM costs""",
+        "Invalid assignment arms": """SELECT abs(count(DISTINCT experiment_group)-2)
+            + count(*) FILTER (experiment_group IS NULL OR experiment_group NOT IN ('control','free_delivery'))
+            FROM assignment""",
+        "Repeated stores": "SELECT count(*)-count(DISTINCT store_id) FROM stores",
+        "Repeated riders": "SELECT count(*)-count(DISTINCT rider_id) FROM riders",
+        "Invalid store schedule": "SELECT count(*) FROM stores WHERE night_enabled IS NULL OR city IS NULL",
         "Conflicting event payloads": "SELECT count(*)-count(DISTINCT order_id) FROM events",
         "Unresolved stores": "SELECT count(*) FROM normalized WHERE city IS NULL",
         "Unexpected clock source": """SELECT count(*) FROM normalized WHERE
@@ -78,7 +103,7 @@ def audit(db):
     if any(failures.values()):
         raise ValueError(failures)
     pd.DataFrame(list(failures.items()), columns=["check", "exceptions"]).to_csv(
-        OUT / "checks.csv", index=False
+        out / "checks.csv", index=False
     )
     stats = {
         "rows": "SELECT count(*) FROM normalized",
@@ -129,7 +154,7 @@ def format_answer(i, frame):
     return f"Free {f:.6f}   /   Control {c:.6f}   /   Lift {lift:+.4f}%"
 
 
-def answers(db):
+def answers(db, out):
     sql = (SQL / "answers.sql").read_text(encoding="utf8")
     table = []
     md = [
@@ -155,14 +180,14 @@ def answers(db):
         )
         md.append(f"| {key} | {question} | {answer} | `{' '.join(query.split())}` |")
     assert len(table) == 12
-    (OUT / "answers.md").write_text("\n".join(md) + "\n", encoding="utf8")
+    (out / "answers.md").write_text("\n".join(md) + "\n", encoding="utf8")
     pd.DataFrame(table).drop(columns="rows").to_csv(
-        OUT / "answers.csv", index=False, encoding="utf-8-sig"
+        out / "answers.csv", index=False, encoding="utf-8-sig"
     )
-    (OUT / "answers.json").write_text(json.dumps(table, ensure_ascii=False, indent=2), encoding="utf8")
+    (out / "answers.json").write_text(json.dumps(table, ensure_ascii=False, indent=2), encoding="utf8")
 
 
-def export(db):
+def export(db, out):
     for name, query in {
         "economics": "SELECT * FROM economics ORDER BY band DESC, city",
         "spellings": """SELECT spelling, city, count(*) AS raw_rows FROM normalized
@@ -174,30 +199,38 @@ def export(db):
                       sum(on_time) AS timely, count(distinct customer_id) AS buyers,
                       sum(gmv)-sum(refund) AS net_gmv FROM launched GROUP BY band ORDER BY band DESC""",
     }.items():
-        db.execute(query).df().to_csv(OUT / f"{name}.csv", index=False, float_format="%.8f")
+        db.execute(query).df().to_csv(out / f"{name}.csv", index=False, float_format="%.8f")
     # Random surrogate IDs let repeat be recomputed for any slice. No raw customer or order IDs.
     detail = db.execute("""SELECT customer_id, city, store_id, dt, wk, hr, band, arm, gmv, refund,
              discount, delivery_fee, on_time, revenue, rider, pack, allocated, cm
              FROM detail ORDER BY order_id""").df()
     uid = pd.factorize(detail.pop("customer_id"), sort=True)[0]
     detail["buyer"] = np.random.default_rng(2026).permutation(uid.max() + 1)[uid].astype("int32")
-    detail.to_parquet(OUT / "orders.parquet", index=False, compression="zstd")
+    detail.to_parquet(out / "orders.parquet", index=False, compression="zstd")
     assert np.isclose(
         detail.cm.sum(), db.execute("SELECT sum(cm) FROM ledger").fetchone()[0], rtol=0, atol=0.01
     ), "Check for a whole city-week without any orders"
 
 
 def main(folder):
-    OUT.mkdir(exist_ok=True)
-    db, hashes = model(folder)
-    counts = audit(db)
-    (OUT / "quality.json").write_text(json.dumps(counts, indent=2))
-    (OUT / "inputs.json").write_text(json.dumps(hashes, indent=2))
-    answers(db)
-    export(db)
     from analysis import analyze
 
-    analyze(db, OUT)
+    OUT.mkdir(exist_ok=True)
+    db, hashes = model(folder)
+    # Build beside the published files. An open app must never see a partially
+    # written Parquet footer or truncated CSV, even when build.py runs locally.
+    with TemporaryDirectory(dir=OUT, prefix=".staging-") as work:
+        out = Path(work)
+        counts = audit(db, out)
+        (out / "quality.json").write_text(json.dumps(counts, indent=2))
+        (out / "inputs.json").write_text(json.dumps(hashes, indent=2))
+        answers(db, out)
+        export(db, out)
+        analyze(db, out)
+        for src in out.iterdir():
+            dest = OUT / src.name
+            if not dest.exists() or not filecmp.cmp(src, dest, shallow=False):
+                src.replace(dest)
     print("Built", counts["clean"], "deliveries and", counts["launch"], "post-launch orders.")
 
 

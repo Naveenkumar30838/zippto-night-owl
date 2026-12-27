@@ -1,4 +1,12 @@
 check,exceptions
+Missing event fields,0
+Invalid event type,0
+Invalid rider cost schedule,0
+Invalid cost sheet,0
+Invalid assignment arms,0
+Repeated stores,0
+Repeated riders,0
+Invalid store schedule,0
 Conflicting event payloads,0
 Unresolved stores,0
 Unexpected clock source,0

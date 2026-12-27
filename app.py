@@ -20,9 +20,40 @@ st.set_page_config(page_title="Night Owl · Zippto", page_icon="🌙", layout="w
 st.html("<style>" + (ROOT / "design.css").read_text(encoding="utf8") + "</style>")
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False, max_entries=1)
+def cached_orders(modified):
+    # The shared launch extract is read-only. Each view computes its own aggregates.
+    fields = [
+        "city",
+        "arm",
+        "band",
+        "store_id",
+        "wk",
+        "dt",
+        "hr",
+        "buyer",
+        "on_time",
+        "gmv",
+        "refund",
+        "cm",
+        "allocated",
+    ]
+    frame = pd.read_parquet(R / "orders.parquet", columns=fields)
+    return frame.astype(
+        {
+            "city": "category",
+            "arm": "category",
+            "band": "category",
+            "store_id": "category",
+            "wk": "int8",
+            "hr": "int8",
+            "on_time": "int8",
+        }
+    )
+
+
 def orders():
-    return pd.read_parquet(R / "orders.parquet")
+    return cached_orders((R / "orders.parquet").stat().st_mtime_ns)
 
 
 def csv(name):
@@ -141,7 +172,7 @@ def overview():
         f"{city or 'All cities'} &nbsp; / &nbsp; {'W' + str(wk) if wk else 'W09 – W16'} &nbsp; / &nbsp; {(arm or 'Both groups').replace('_', ' ')}",
         f"{label} orders {verb} {money(abs(cm))} each",
         f"Each order contributes {money((d.cm + d.allocated).mean())} before store costs. "
-        f"Stores cost {money(d.allocated.mean())} per order in this selection.",
+        f"Scheduled overnight store costs add {money(d.allocated.mean())} per order in this selection.",
     )
     repeat = d.buyer.value_counts().ge(2).sum()
     tiles(
@@ -166,7 +197,7 @@ def overview():
         t1, t2 = st.columns([1.1, 1])
         with t1:
             title("Daily trend" if wk else "Weekly trend", "Delivered orders only")
-        metric = t2.selectbox("Trend metric", list(m)[:6], label_visibility="collapsed", key="trend")
+        metric = t2.selectbox("Trend metric", list(m), label_visibility="collapsed", key="trend")
         x = [v.strftime("%d %b") if wk else f"W{int(v):02}" for v in time.Period]
         vals = time[metric]
         fig = go.Figure(
@@ -217,17 +248,27 @@ def overview():
         )
         x, y = st.columns(2)
         store = x.selectbox("Store", ["All stores"] + sorted(d.store_id.unique()), key="store")
-        level = y.selectbox(
-            "Break down by",
-            ["Store", "Hour of day", "Date", "Week", "City", "Experiment group", "Hour band"],
-            key="detail",
-        )
-        col = ["store_id", "hr", "dt", "wk", "city", "arm", "band"][
-            ["Store", "Hour of day", "Date", "Week", "City", "Experiment group", "Hour band"].index(
-                level
+        dimensions = {
+            "Store": "store_id",
+            "Hour of day": "hr",
+            "Date": "dt",
+            "Week": "wk",
+            "City": "city",
+            "Experiment group": "arm",
+            "Hour band": "band",
+        }
+        level = y.selectbox("Break down by", list(dimensions), key="detail")
+        col = dimensions[level]
+        drill = subset(d, store=None if store == "All stores" else store)
+        if drill.empty:
+            st.info("No deliveries for this store. Choose All stores or reset the filters.")
+            return
+        rows = grouped(drill, col, level)
+        if store != "All stores":
+            sm = metrics(drill)
+            st.caption(
+                f"{store} · {len(drill):,} orders · {money(sm['GMV'])} GMV · {money(sm['CM / order'])} per delivery · {sm['Repeat %']:.2f}% repeat. The cards above cover all filtered stores."
             )
-        ]
-        rows = grouped(subset(d, store=None if store == "All stores" else store), col, level)
         if col == "hr":
             rows[level] = rows[level].map(lambda h: f"{h:02}:00")
         if col == "dt":
@@ -238,7 +279,7 @@ def overview():
         st.download_button(
             "Download breakdown",
             rows.to_csv(index=False, float_format="%.4f"),
-            "breakdown.csv",
+            f"{city or 'all'}-{band or 'both'}-W{wk or '09-16'}-{arm or 'both'}-{store.replace(' ', '_')}-{col}.csv",
             "text/csv",
         )
         st.caption(
@@ -248,6 +289,7 @@ def overview():
 
 def economics():
     e = csv("economics")
+    quality = read("quality")
     hero(
         "Unit economics  /  W09 – W16",
         "Every city lost money at night",
@@ -265,10 +307,9 @@ def economics():
         fig = go.Figure(
             go.Waterfall(
                 x=["Goods¹", "Fees", "Rider", "Pack", "Store", "Margin"],
-                y=[0.22 * (r.aov - r.discount), r.fee, -r.rider, -r.pack, -r.rent, 0],
+                y=[r.revenue - r.fee, r.fee, -r.rider, -r.pack, -r.rent, 0],
                 text=[
-                    money(z)
-                    for z in [0.22 * (r.aov - r.discount), r.fee, -r.rider, -r.pack, -r.rent, r.cm_order]
+                    money(z) for z in [r.revenue - r.fee, r.fee, -r.rider, -r.pack, -r.rent, r.cm_order]
                 ],
                 textposition="outside",
                 measure=["relative"] * 5 + ["total"],
@@ -288,9 +329,9 @@ def economics():
         title("Break-even calculator", "Night only · uses the selected market's observed mix.")
         n = e[e.city.eq(city) & e.band.eq("Night")].iloc[0]
         variable = n.cm_order + n.rent
-        vol = 2300 / n.rent
+        vol = quality["fixed"] / n.rent
         volume = st.slider("Orders per store-night", 1, 85, round(vol), key=f"vol_{city}")
-        cost = st.slider("Night cost per store (₹)", 1000, 3500, 2300, 50)
+        cost = st.slider("Night cost per store (₹)", 1000, 3500, int(quality["fixed"]), 50)
         margin = variable * volume - cost
         st.metric("Simulated store-night CM", money(margin))
         insight(
@@ -317,22 +358,35 @@ def economics():
 
 def experiment():
     e, meta, w = csv("effects"), read("experiment"), csv("weekly")
+    arms = csv("arms").set_index("arm")
+    result = e.set_index("metric")
+    frequency, effect = result.loc["Night orders / user"], result.loc["Night CM / user"]
+
+    def rate_tile(label, group, rate):
+        arm = arms.loc[group]
+        return (label, f"{rate:.6f}", f"{arm.orders:,.0f} orders · {arm.assigned:,.0f} users", NAVY)
+
     hero(
         "Randomized fee test  /  intent to treat",
-        "The waiver raised frequency but cost ₹12.48 per user",
-        "Compare all assigned customers, including 33,032 people with no night orders. This measures the fee waiver with the network open.",
+        f"The waiver raised frequency but cost {money(-effect.delta)} per user",
+        f"Night orders per assigned user include {int((arms.assigned - arms.buyers).sum()):,} people with zero night orders. The comparison holds the network open.",
     )
     tiles(
         [
-            ("Free delivery", "0.746706", "15,754 orders · 21,098 users", NAVY),
-            ("Control", "0.650129", "13,589 orders · 20,902 users", NAVY),
+            rate_tile("Free delivery", "free_delivery", frequency.free),
+            rate_tile("Control", "control", frequency.control),
             (
                 "Relative lift",
                 f"+{meta['lift']:.2f}%",
                 f"95% CI {meta['lift_low']:.2f}% to {meta['lift_high']:.2f}%",
                 TEAL,
             ),
-            ("Night CM / user", "−₹12.48", "95% CI −₹14.16 to −₹10.80", RED),
+            (
+                "Night CM change / user",
+                money(effect.delta),
+                f"95% CI {money(effect.low)} to {money(effect.high)}",
+                RED,
+            ),
         ]
     )
     with st.container(border=True):
@@ -397,7 +451,7 @@ def outlook():
     f, w = csv("forecast"), csv("weekly")
     hero(
         "Four-week outlook  /  W17 – W20",
-        "Plan for 14,152 night deliveries",
+        f"Plan for {f.forecast.sum():,.0f} night deliveries",
         "Current-policy baseline for 23 November through 20 December 2026. Reforecast after any change in the fee or store network.",
     )
     with st.container(border=True):
@@ -405,10 +459,13 @@ def outlook():
         x = list(range(16, 21))
         fig = go.Figure()
         fig.add_scatter(x=w.metric, y=w.volume, name="Delivered", line_color=NAVY)
-        fig.add_scatter(x=x[1:], y=f.high, line_width=0, showlegend=False, hoverinfo="skip")
+        fig.add_scatter(
+            x=x[1:], y=f.high, mode="lines", line_width=0, showlegend=False, hoverinfo="skip"
+        )
         fig.add_scatter(
             x=x[1:],
             y=f.low,
+            mode="lines",
             fill="tonexty",
             fillcolor="rgba(19,140,125,.13)",
             line_width=0,
@@ -459,7 +516,12 @@ def chat():
     )
     if request:
         history.append(
-            (request, ask(request, orders(), read("answers"), csv("forecast"), csv("effects")))
+            (
+                request,
+                ask(
+                    request, orders(), read("answers"), csv("forecast"), csv("effects"), read("quality")
+                ),
+            )
         )
         del history[:-10]
     for question, response in history:
@@ -479,6 +541,12 @@ def audit():
     )
     b.download_button(
         "Download model SQL", (ROOT / "sql/model.sql").read_bytes(), "model.sql", "text/plain"
+    )
+    st.download_button(
+        "Download all 12 SQL queries",
+        (ROOT / "sql/answers.sql").read_bytes(),
+        "answers.sql",
+        "text/plain",
     )
     for item in read("answers"):
         with st.expander(item["id"] + "  ·  " + item["question"], expanded=item["id"] == "01"):

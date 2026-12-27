@@ -32,6 +32,7 @@ def metrics(d):
         "Net GMV": d.gmv.sum() - d.refund.sum(),
         "Refund %": 100 * d.refund.sum() / d.gmv.sum(),
         "Refunds": d.refund.sum(),
+        "Refunded orders": int(d.refund.gt(0).sum()),
     }
 
 
@@ -48,14 +49,14 @@ def subset(d, city=None, band=None, wk=None, arm=None, store=None):
 
 
 def fmt(k, v):
-    if k in ["Orders", "Buyers"]:
+    if k in ["Orders", "Buyers", "Refunded orders"]:
         return f"{v:,.0f}"
     return f"{v:.2f}%" if "%" in k else money(v)
 
 
-def ask(prompt, data, answers, forecast, effects):
+def ask(prompt, data, answers, forecast, effects, quality=None):
     """Only aggregate recognized data fields. No generated code, SQL or remote calls."""
-    s = prompt.lower().strip()
+    s = prompt.lower().strip().replace("free_delivery", "free delivery")
 
     def match(p):
         return re.search(r"\b(?:" + p + r")\b", s)
@@ -64,16 +65,43 @@ def ask(prompt, data, answers, forecast, effects):
     if q:
         a = answers[int(q[1]) - 1]
         return f"**{a['question']}**  \n{a['answer']}\n\n```sql\n{a['sql']}\n```"
+    if match("before launch|pre[- ]?launch|before september|prior to launch"):
+        return "The explorer covers W09–16 only. See Fee experiment for pre-launch comparisons."
+    if match("cancelled|canceled|cancellations?|test orders?|raw rows?") and not match(
+        "utc|duplicates?"
+    ):
+        if quality and s.strip("? .") in ("raw rows", "how many raw rows", "total raw rows"):
+            return f"**{quality['rows']:,} raw events** before any cleaning across all 16 weeks."
+        return "See SQL & audit for test orders, cancellations and raw event counts. The explorer contains deliveries only."
     cities = [c for c, r in ALIASES.items() if match(r)]
     bands = [
         b for b, r in [("Night", "nights?|late night|midnight"), ("Day", "days?|daytime")] if match(r)
     ]
     groups = [k for k, r in zip(ARMS, ["free|treatment|waiver", "control|paid"]) if match(r)]
-    weeks = [int(w) for w in re.findall(r"\b(?:w|week)\s*0?(\d{1,2})\b", s)]
+    weeks = [int(w) for w in re.findall(r"\b(?:w|weeks?)\s*(\d{1,4})\b", s)]
     store = match(r"s(?:ben|mum|gur|hyd)\d{2}")
     store = store[0].upper() if store else None
-    if any(w not in range(9, 17) for w in weeks) or len(weeks) > 1:
+    if (
+        any(w not in range(9, 17) for w in weeks)
+        or len(weeks) > 1
+        or match(r"(?:w|weeks?)\s*\d+\s*(?:to|[-–])\s*\d+")
+    ):
         return "Choose one week from W09 to W16, or say “by week” for the full trend."
+    if match(
+        r"hours?|hourly|yesterday|today|tomorrow|last week|weekends?|weekdays?|(?:mon|tues|wednes|thurs|fri|satur|sun)day|\d+\s*(?:am|pm)|\d+:\d+|(?:sep|oct|nov|dec)[a-z]*"
+    ):
+        return "Use Overview for dates or hours. I handle city, band, week number, store and group."
+    # Do not silently turn an unknown market, date or filter into a network total.
+    if match("delhi|chennai|pune|kolkata|noida|ahmedabad|jaipur|lucknow|surat|kochi|goa|indore") or (
+        not cities
+        and not store
+        and match(
+            r"(?:in|from|for) (?!all|the|each|every|both|any|this|a |night|day|free|control|paid|week|w\d|users|cities|city|india|zippto|assigned|delivered|orders|buyers|customers|group|treatment|late)\w+"
+        )
+    ):
+        return "I could not match that filter. Available cities are Bengaluru, Mumbai, Gurugram and Hyderabad."
+    if match(r"(?:s[a-z]{3}\d+|store\s*\d+)") and not store:
+        return "Use a store ID from the Overview drill-down, such as SBEN00."
     if match("forecast|predict|outlook|prediction"):
         if cities or store or groups or weeks or "Day" in bands:
             return "The forecast covers all cities and groups at night. Ask “forecast night orders”."
@@ -86,42 +114,45 @@ def ask(prompt, data, answers, forecast, effects):
             return "Break-even uses the whole night network in a city. Try “Mumbai break-even”."
         night = data[data.band.eq("Night")]
         lines = []
-        for city in cities or ["All cities"]:
+        fixed = quality["fixed"] if quality else 2300
+        for city in cities or (CITIES if match("city|cities") else ["All cities"]):
             rows = night if city == "All cities" else night[night.city.eq(city)]
-            need = 2300 / (rows.cm + rows.allocated).mean()
-            lines.append(f"{city} — {need:.1f} required vs {2300 / rows.allocated.mean():.1f} observed.")
+            need = fixed / (rows.cm + rows.allocated).mean()
+            lines.append(
+                f"{city} — {need:.1f} required vs {fixed / rows.allocated.mean():.1f} observed."
+            )
         return "**Orders per store-night** · W09–16 at the current mix  \n" + "  \n".join(lines)
     if match("lift|experiment|conversion|per assigned user|significan(?:t|ce)"):
-        if cities or store or weeks or "Day" in bands:
+        if cities or store or weeks or match("by week|weekly|by city|by store"):
             return "The fee test uses all 42,000 assigned users over eight weeks. Ask “night lift” for the overall result."
-        i = (
-            1
-            if match("conversion")
-            else 4
-            if match("margin|profit|cm")
-            else 3
-            if match("aov|basket")
-            else 0
-        )
+        if "Day" in bands:
+            if len(bands) > 1 or match("conversion|margin|profit|cm|aov|basket"):
+                return "For daytime outcomes I can compare day orders per assigned user. Try “day order lift”."
+            i = 7
+        elif match("conversion"):
+            i = 1
+        elif match("margin|profit|cm"):
+            i = 6 if match("per order|booked") else 4
+        elif match("aov|basket"):
+            i = 3
+        elif match("per buyer|per night buyer"):
+            i = 2
+        else:
+            i = 0
         r = effects.iloc[i]
+        unit = "by assigned group" if i in [2, 3, 6] else "across all assigned customers"
         text = (
-            f"**{r.metric}** across all assigned customers  \nFree {r.free:.4f} · Control {r.control:.4f}  \n"
+            f"**{r.metric}** {unit}  \nFree {r.free:.6f} · Control {r.control:.6f}  \n"
             f"Difference {r.delta:+.4f} (95% CI {r.low:.4f} to {r.high:.4f}, p = {r.p:.3g})."
         )
-        if i == 0:
+        if i in [0, 7]:
             text += f" Relative lift **{100 * r.delta / r.control:+.4f}%**."
         return text
-    if match("night share|share of night|share of orders|(?:percentage|percent) of (?:night )?orders"):
-        base = subset(data, wk=weeks[0] if weeks else None, store=store)
-        if cities:
-            base = base[base.city.isin(cities)]
-        if groups:
-            base = base[base.arm.isin([ARMS[g] for g in groups])]
-        if base.empty:
-            return "No deliveries match that selection."
-        b = bands[0] if len(bands) == 1 else "Night"
-        count = base.band.eq(b).sum()
-        return f"**{b} share · {100 * count / len(base):.4f}%** ({count:,} out of {len(base):,} deliveries in the selection)."
+    share = match(
+        r"(?:night|day) share|share of (?:night|day|orders)|(?:percentage|percent) of (?:(?:night|day) )?orders"
+    ) or re.search(r"% of (?:all |night |day )?orders", s)
+    if share and not bands:
+        return "Please specify night or day, for example “night share by city”."
     for trigger, number in [
         ("duplicates?|duplicate rows", 10),
         ("utc", 11),
@@ -130,21 +161,27 @@ def ask(prompt, data, answers, forecast, effects):
         if match(trigger) and not (cities or groups or weeks or store):
             a = answers[number - 1]
             return f"**{a['question']}**  \n{a['answer']} · Ask Q{number} for SQL."
-    if match("hour|hourly|yesterday|today|tomorrow|last week|weekend|monday|sunday|[0-9]+am|[0-9]+pm"):
-        return "Use the Overview drill-down for hours and dates. I handle city, band, week number, store and group."
+    if match("16 weeks|after cleaning|all 16|utc|duplicates?"):
+        return (
+            "The cleaning queries are for the full dataset. Use Q1, Q10 or Q11 without launch filters."
+        )
     keys = [
         k
         for k, r in [
             ("Net GMV", "net gmv|net sales"),
             ("AOV", "aov|basket|average order value"),
             ("Repeat %", "repeat|retention|repeaters"),
-            ("On time %", "on.time|timely|punctuality"),
-            ("Refund %", "refund rate|refund share"),
+            ("On time %", "on[ -]?time|timely|punctuality|within.*promis(?:ed|e)"),
+            ("Refund %", "refund rate|refund share|refunded gmv as"),
+            (
+                "Refunded orders",
+                "how many refunds?|number of refunds?|refund count|refunded orders|orders refunded",
+            ),
             ("Refunds", "refunds?|refunded"),
             ("Total CM", "total (?:cm|margin|contribution|profit|loss)"),
             (
                 "CM / order",
-                "cm|margin|profit|profitable|profitability|loss|lose|losing|contribution|worst",
+                "cm|margins?|profit|profitable|profitability|loss|loses?|losing|contribution",
             ),
             ("Buyers", "buyers?|customers?|users?"),
             ("GMV", "gmv|sales"),
@@ -152,11 +189,18 @@ def ask(prompt, data, answers, forecast, effects):
         ]
         if match(r)
     ]
-    if not keys:
+    if not keys and not share:
         return "Try “night AOV by city”, “Mumbai repeat rate W12”, “night lift”, “forecast” or Q1 through Q12."
-    key = keys[0]
+    share_band = bands[0] if len(bands) == 1 else "Night"
+    key = share_band + " share %" if share else keys[0]
+    if "AOV" in keys and "GMV" in keys and match("and gmv|and aov"):
+        return "Please ask for one measure at a time, such as “night AOV in Mumbai” or “night GMV in Mumbai”."
     d = data
-    for col, values in [("city", cities), ("band", bands), ("arm", [ARMS[k] for k in groups])]:
+    for col, values in [
+        ("city", cities),
+        ("band", [] if share else bands),
+        ("arm", [ARMS[k] for k in groups]),
+    ]:
         if values:
             d = d[d[col].isin(values)]
     d = subset(d, wk=weeks[0] if weeks else None, store=store)
@@ -167,35 +211,46 @@ def ask(prompt, data, answers, forecast, effects):
         + bands
         + groups
         + ([store] if store else [])
-        + ([f"W{weeks[0]}"] if weeks else ["W09–16"])
+        + ([f"W{weeks[0]:02d}"] if weeks else ["W09–16"])
     )
-    split = next(
-        (
-            c
-            for c, ok in [
-                ("city", len(cities) > 1 or match("city|cities|where")),
-                ("store_id", match("stores?|locations?") and not store),
-                ("wk", match("by week|weekly|trend|each week")),
-                ("band", len(bands) > 1 or match("by band")),
-                ("arm", len(groups) > 1 or match("by group|by arm")),
-            ]
-            if ok
-        ),
-        None,
-    )
+    split = [
+        c
+        for c, ok in [
+            ("city", len(cities) > 1 or (match("city|cities|where") and not match("all cities"))),
+            ("store_id", match("stores?|locations?") and not store),
+            ("wk", match("by weeks?|weekly|trend|each week")),
+            ("band", not share and (len(bands) > 1 or match("by band"))),
+            ("arm", len(groups) > 1 or match("(?:by|and|each) (?:experiment )?(?:groups?|arms?)")),
+        ]
+        if ok
+    ]
+
+    def value(frame):
+        if share:
+            return 100 * frame.band.eq(share_band).mean()
+        return metrics(frame)[key]
+
     if split:
-        ranking = grouped(d, split, "name").sort_values(
-            key, ascending=bool(match("lowest|worst|negative|least"))
-        )
-        lines = [f"**{key}** · {scope}"]
-        for _, row in ranking.iterrows():
-            label = (
-                f"W{int(row['name']):02d}"
-                if split == "wk"
-                else str(row["name"]).replace("_", " ").title()
-                if split == "arm"
-                else row["name"]
+        if len(split) > 2 or d.groupby(split, observed=True).ngroups > 32:
+            return (
+                "Please narrow the comparison to one city or one week, or use the Overview drill-down."
             )
-            lines.append(f"{label} — {fmt(key, row[key])}")
+        ranking = []
+        for labels, frame in d.groupby(split, observed=True):
+            label = " / ".join(
+                f"W{int(v):02d}" if k == "wk" else v.replace("_", " ").title() if k == "arm" else v
+                for k, v in zip(split, labels)
+            )
+            ranking.append((label, value(frame)))
+        if len(split) == 1 and ("wk" not in split or match("rank|highest|lowest|worst|best")):
+            ascending = bool(match("lowest|negative|least|smallest"))
+            if match("worst|best"):
+                ascending = bool(match("worst")) != key.startswith("Refund")
+            ranking.sort(key=lambda x: x[1], reverse=not ascending)
+        lines = [f"**{key}** · {scope}"]
+        for label, number in ranking:
+            lines.append(f"{label} — {fmt(key, number)}")
         return "  \n".join(lines)
-    return f"**{key} · {fmt(key, metrics(d)[key])}**  \n{scope} · {len(d):,} delivered orders."
+    if share:
+        return f"**{share_band} share · {value(d):.4f}%**  \n{scope} · {d.band.eq(share_band).sum():,} of {len(d):,} deliveries."
+    return f"**{key} · {fmt(key, value(d))}**  \n{scope} · {len(d):,} delivered orders."

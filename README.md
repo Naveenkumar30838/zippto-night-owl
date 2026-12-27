@@ -76,4 +76,12 @@ The PDF is already included. Regenerating it uses Segoe UI and Consolas on Windo
 
 The experiment uses customer-level variance, delta-method ratios, a log relative-lift interval and a within-customer late-versus-early contrast. The regression sensitivity controls for tenure, city and prior orders and spend. See report pp. 4, 5 and 9 for assumptions. The forecast compares four simple methods over four successive one-week tests. Its stress range is a planning aid.
 
-Codex assisted with profiling, code, analysis, tests, visuals and writing. An early raw-ID comparison found no refund links. Reviewing example IDs exposed the suffix. The corrected matching logic is checked against all 10,005 unique refunds and a separate pandas reconstruction. The tests also check the projected dashboard metrics across 128 filter combinations, the primary standard error, midnight boundaries and an empty store fixture.
+Codex assisted with profiling, code, analysis, tests, visuals and writing. An early raw-ID comparison found no refund links. Reviewing example IDs exposed the suffix. The corrected matching logic is checked against all 10,005 unique refunds and a separate pandas reconstruction.
+
+### Verification coverage
+
+- The raw-file checker compares all 12 SQL results with an independent pandas reconstruction and checks that the answers and executed SQL appear on PDF pages 7–8.
+- The dashboard has 405 filter combinations including all-city, all-hour, all-week and pooled assignment options. The tests check 12 metrics for each selection, including the 128 combinations with every filter specified.
+- The experiment checks independently reconstruct nine outcomes, eight weekly estimates and three early/late contrasts. Ratio standard errors use a covariance calculation as a second check. The four forecasting baselines are checked with lagged rolling means.
+- The UI suite exercises seven pages, seven drill-down dimensions, 12 trend choices, all weeks, invalid store resets, calculator extremes and 45 assistant checks. The assistant supports a limited vocabulary. Check its displayed scope for each question.
+- Rebuilding uses a temporary directory and replaces finished files individually. Low-memory machines can run the build, verification and UI tests one after another. The deployed app only reads the precomputed results.

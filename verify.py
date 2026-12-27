@@ -2,12 +2,16 @@
 
 import argparse
 import hashlib
+import itertools
 import json
+from math import erfc, sqrt
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from pypdf import PdfReader
+
+from metrics import metrics, subset
 
 ROOT = Path(__file__).resolve().parent
 R = ROOT / "results"
@@ -117,7 +121,9 @@ def verify(folder):
         )
 
     pd.testing.assert_frame_equal(aggregate(a), aggregate(view), check_dtype=False, atol=1e-7)
-    print("PASS all 128 filter combinations")
+    print("PASS 128 fully specified filter combinations")
+    verify_dashboard(a, view)
+    verify_experiment(a, assign, fixed.sum())
     # Repeat the primary trial comparison directly with zeros included.
     user_count = counts.reindex(assign.index, fill_value=0)
     groups = user_count.groupby(assign.experiment_group)
@@ -126,6 +132,7 @@ def verify(folder):
     np.testing.assert_allclose([primary.se, primary.delta], [se, rates.free_delivery - rates.control])
     print("PASS randomized denominator and primary standard error")
     pdf = ROOT / "output/pdf/night-owl.pdf"
+    assert pdf.is_file(), "The release requires the PDF. Run report.py first."
     if pdf.is_file():
         pages = PdfReader(pdf).pages
         assert len(pages) == 9 and "CFO MEMO" in pages[0].extract_text()
@@ -135,6 +142,130 @@ def verify(folder):
                 assert "".join(segment.split()) in extracted, segment
             assert "".join(ans["sql"].split()) in extracted, ans["id"]
         print("PASS PDF values and SQL for Q01–12")
+
+
+def verify_dashboard(raw, view):
+    """Check the live filter function, including every subtotal and the grand total."""
+    checked = 0
+    dims = ["city", "arm", "band", "wk"]
+    for n in range(5):
+        for group in itertools.combinations(dims, n):
+            slices = raw.groupby(list(group)) if group else [((), raw)]
+            for vals, frame in slices:
+                opts = dict(zip(group, vals))
+                result = metrics(subset(view, **opts))
+                buyers = frame.buyer.nunique()
+                returning = frame.loc[frame.buyer.duplicated(), "buyer"].nunique()
+                count = len(frame)
+                expected = [
+                    count,
+                    frame.gmv.sum(),
+                    frame.gmv.sum() / count,
+                    frame.cm.sum() / count,
+                    100 * returning / buyers,
+                    100 * frame.on_time.sum() / count,
+                    buyers,
+                    frame.cm.sum(),
+                    (frame.gmv - frame.refund).sum(),
+                    100 * frame.refund.sum() / frame.gmv.sum(),
+                    frame.refund.sum(),
+                    (frame.refund > 0).sum(),
+                ]
+                labels = [
+                    "Orders",
+                    "GMV",
+                    "AOV",
+                    "CM / order",
+                    "Repeat %",
+                    "On time %",
+                    "Buyers",
+                    "Total CM",
+                    "Net GMV",
+                    "Refund %",
+                    "Refunds",
+                    "Refunded orders",
+                ]
+                np.testing.assert_allclose(
+                    [result[k] for k in labels], expected, atol=1e-7, rtol=1e-12, err_msg=str(opts)
+                )
+                checked += 1
+    assert checked == 405
+    print("PASS all 405 dashboard selections including subtotals, 12 metrics each")
+
+
+def verify_experiment(d, assign, fixed):
+    """Alternate check via the two-variable covariance formula for ratios."""
+    night, day = d[d.night], d[~d.night]
+
+    def users(series):
+        return series.reindex(assign.index, fill_value=0)
+
+    counts = users(night.groupby("buyer").size())
+    buyers = counts.gt(0).astype(int)
+    spend = users(night.groupby("buyer").gmv.sum())
+    variable = users(night.groupby("buyer").base.sum())
+    booked = users(night.groupby("buyer").cm.sum())
+    days = users(day.groupby("buyer").size())
+    daytime = users(day.groupby("buyer").base.sum())
+    mask = assign.experiment_group.eq("free_delivery")
+
+    def confirm(row, y, x=None):
+        means, variances = [], []
+        for side in [~mask, mask]:
+            yy = y[side].to_numpy()
+            if x is None:
+                means.append(yy.mean())
+                variances.append(yy.var(ddof=1) / len(yy))
+            else:
+                xx = x[side].to_numpy()
+                means.append(yy.mean() / xx.mean())
+                grad = np.array([1 / xx.mean(), -yy.mean() / xx.mean() ** 2])
+                variances.append(grad @ np.cov(yy, xx) @ grad / len(yy))
+        delta = means[1] - means[0]
+        se = sqrt(sum(variances))
+        p = erfc(abs(delta / se) / sqrt(2))
+        actual = [row.control, row.free, row.delta, row.se, row.low, row.high, row.p]
+        expected = [*means, delta, se, delta - 1.96 * se, delta + 1.96 * se, p]
+        np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-10, err_msg=str(row.metric))
+
+    obs = [
+        (counts,),
+        (100 * buyers,),
+        (counts, buyers),
+        (spend, counts),
+        (variable - fixed / len(assign),),
+        (variable,),
+        (booked, counts),
+        (days,),
+        (variable + daytime - fixed / len(assign),),
+    ]
+    for r, args in zip(pd.read_csv(R / "effects.csv").itertuples(), obs, strict=True):
+        confirm(r, *args)
+    byweek = pd.read_csv(R / "weekly.csv")
+    volumes = []
+    for r in byweek.itertuples():
+        deliveries = night.loc[night.wk == r.metric]
+        volumes.append(len(deliveries))
+        assert len(deliveries) == r.volume
+        confirm(r, users(deliveries.groupby("buyer").size()))
+    early = users(night.loc[night.wk <= 12].groupby("buyer").size()) / 4
+    late = counts / 4 - early
+    for row, y in zip(
+        pd.read_csv(R / "novelty.csv").itertuples(), [early, late, late - early], strict=True
+    ):
+        confirm(row, y)
+    print("PASS nine experiment outcomes, eight weekly estimates and three novelty contrasts")
+    series = pd.Series(volumes)
+    backtest = pd.read_csv(R / "backtest.csv")
+    for row in backtest.itertuples():
+        errors = (series - series.shift(1).rolling(row.weeks).mean()).iloc[-4:]
+        np.testing.assert_allclose([errors.abs().mean(), (errors**2).mean() ** 0.5], [row.mae, row.rmse])
+    forecast = pd.read_csv(R / "forecast.csv")
+    assert len(forecast) == 4 and list(forecast.week) == list(range(17, 21))
+    np.testing.assert_allclose(
+        forecast.forecast, series.tail(int(backtest.loc[backtest.mae.idxmin(), "weeks"])).mean()
+    )
+    print("PASS four rolling forecast benchmarks and the four-week baseline")
 
 
 def edge_cases(folder):
