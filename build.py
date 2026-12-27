@@ -35,14 +35,16 @@ def model(folder):
         ("cost_sheet", "costs"),
     ]:
         src = folder / (name + (".json" if name == "cost_sheet" else ".csv"))
-        hashes[src.name] = hashlib.sha256(src.read_bytes()).hexdigest()
+        with src.open("rb") as data:
+            hashes[src.name] = hashlib.file_digest(data, "sha256").hexdigest()
         if name == "cost_sheet":
-            reader = "read_json_auto(?)"
+            # v1.1 contains a single 324-byte object. Bound the JSON reader's buffers.
+            reader = "read_json_auto(?, maximum_object_size=65536)"
         elif name == "orders":
-            reader = """read_csv(?, types={'created_at':'VARCHAR', 'gmv':'DECIMAL(12,2)',
+            reader = """read_csv(?, max_line_size=8192, types={'created_at':'VARCHAR', 'gmv':'DECIMAL(12,2)',
                       'discount':'DECIMAL(12,2)', 'delivery_fee':'DECIMAL(12,2)'})"""
         else:
-            reader = "read_csv(?)"
+            reader = "read_csv(?, max_line_size=8192)"
         db.execute(f"CREATE TABLE {table} AS SELECT * FROM {reader}", [str(src)])
     db.execute((SQL / "model.sql").read_text(encoding="utf8"))
     return db, hashes
