@@ -1,0 +1,14 @@
+check,exceptions
+Conflicting event payloads,0
+Unresolved stores,0
+Unexpected clock source,0
+Invalid refunds,0
+Invalid deliveries,0
+Non-eligible nights,0
+Repeated delivery key,0
+Missing assignments or customers,0
+Repeated assignment,0
+Repeated customer,0
+Unexpected fee,0
+Location mismatch,0
+Missing or extra calendar entries,0

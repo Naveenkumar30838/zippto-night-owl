@@ -1,0 +1,174 @@
+[
+  {
+    "id": "01",
+    "question": "Delivered orders after cleaning, all 16 weeks",
+    "answer": "316,981",
+    "sql": "SELECT count(*) AS orders FROM delivered;",
+    "rows": [
+      {
+        "orders": 316981
+      }
+    ]
+  },
+  {
+    "id": "02",
+    "question": "Net GMV by city, ranked",
+    "answer": "1. Bengaluru ₹32,123,771.74 · 2. Mumbai ₹29,164,027.49 · 3. Gurugram ₹17,017,372.66 · 4. Hyderabad ₹16,815,852.52",
+    "sql": "SELECT rank() OVER (ORDER BY sum(gmv - refund) DESC) AS rank,\n       city, sum(gmv - refund) AS net_gmv\nFROM launched GROUP BY city ORDER BY rank;",
+    "rows": [
+      {
+        "rank": 1,
+        "city": "Bengaluru",
+        "net_gmv": 32123771.74
+      },
+      {
+        "rank": 2,
+        "city": "Mumbai",
+        "net_gmv": 29164027.49
+      },
+      {
+        "rank": 3,
+        "city": "Gurugram",
+        "net_gmv": 17017372.66
+      },
+      {
+        "rank": 4,
+        "city": "Hyderabad",
+        "net_gmv": 16815852.52
+      }
+    ]
+  },
+  {
+    "id": "03",
+    "question": "Night share of delivered orders",
+    "answer": "16.8904%",
+    "sql": "SELECT 100.0 * count(*) FILTER (band = 'Night') / count(*) AS pct\nFROM launched;",
+    "rows": [
+      {
+        "pct": 16.89039061510655
+      }
+    ]
+  },
+  {
+    "id": "04",
+    "question": "Average order value",
+    "answer": "Night ₹475.08   /   Day ₹575.30",
+    "sql": "SELECT band, avg(gmv) AS aov\nFROM launched GROUP BY band ORDER BY band DESC;",
+    "rows": [
+      {
+        "band": "Night",
+        "aov": 475.07597246361996
+      },
+      {
+        "band": "Day",
+        "aov": 575.3007707278558
+      }
+    ]
+  },
+  {
+    "id": "05",
+    "question": "Delivered within the promise",
+    "answer": "Night 80.3122%   /   Day 66.5840%",
+    "sql": "SELECT band, 100 * avg(on_time) AS pct\nFROM launched GROUP BY band ORDER BY band DESC;",
+    "rows": [
+      {
+        "band": "Night",
+        "pct": 80.31216985311659
+      },
+      {
+        "band": "Day",
+        "pct": 66.58401612378188
+      }
+    ]
+  },
+  {
+    "id": "06",
+    "question": "Contribution per order including the full store calendar",
+    "answer": "Night ₹-21.52   /   Day ₹97.17",
+    "sql": "SELECT band, sum(cm) / sum(orders) AS cm_order\nFROM ledger GROUP BY band ORDER BY band DESC;",
+    "rows": [
+      {
+        "band": "Night",
+        "cm_order": -21.52177451521653
+      },
+      {
+        "band": "Day",
+        "cm_order": 97.17427785265599
+      }
+    ]
+  },
+  {
+    "id": "07",
+    "question": "Lowest night contribution per order",
+    "answer": "Hyderabad ₹-52.14",
+    "sql": "SELECT city, sum(cm) / sum(orders) AS cm_order\nFROM ledger WHERE band = 'Night'\nGROUP BY city ORDER BY cm_order LIMIT 1;",
+    "rows": [
+      {
+        "city": "Hyderabad",
+        "cm_order": -52.1430891918593
+      }
+    ]
+  },
+  {
+    "id": "08",
+    "question": "Share of night buyers with two or more night orders",
+    "answer": "85.7159%",
+    "sql": "SELECT 100.0 * count(*) FILTER (nights >= 2) / count(*) AS pct\nFROM users WHERE nights > 0;",
+    "rows": [
+      {
+        "pct": 85.71587867975022
+      }
+    ]
+  },
+  {
+    "id": "09",
+    "question": "Refunded value as a share of GMV",
+    "answer": "Night 2.7188%   /   Day 1.8104%",
+    "sql": "SELECT band, 100 * sum(refund) / sum(gmv) AS pct\nFROM launched GROUP BY band ORDER BY band DESC;",
+    "rows": [
+      {
+        "band": "Night",
+        "pct": 2.71875241070682
+      },
+      {
+        "band": "Day",
+        "pct": 1.8103980846463
+      }
+    ]
+  },
+  {
+    "id": "10",
+    "question": "Extra rows removed across all event IDs",
+    "answer": "3,702",
+    "sql": "SELECT count(*) - count(DISTINCT order_id) AS duplicate_rows\nFROM raw_orders;",
+    "rows": [
+      {
+        "duplicate_rows": 3702
+      }
+    ]
+  },
+  {
+    "id": "11",
+    "question": "Raw rows stamped in UTC",
+    "answer": "102,224",
+    "sql": "SELECT count(*) AS utc_rows FROM raw_orders\nWHERE ends_with(created_at, 'Z');",
+    "rows": [
+      {
+        "utc_rows": 102224
+      }
+    ]
+  },
+  {
+    "id": "12",
+    "question": "Night orders per assigned user and relative lift",
+    "answer": "Free 0.746706   /   Control 0.650129   /   Lift +14.8550%",
+    "sql": "WITH rates AS (\n  SELECT avg(nights) FILTER (arm = 'free_delivery') AS free_rate,\n         avg(nights) FILTER (arm = 'control') AS control_rate\n  FROM users\n)\nSELECT *, 100 * (free_rate / control_rate - 1) AS lift_pct FROM rates;",
+    "rows": [
+      {
+        "free_rate": 0.74670584889563,
+        "control_rate": 0.6501291742417,
+        "lift_pct": 14.85499781894515
+      }
+    ]
+  }
+]

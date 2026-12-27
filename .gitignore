@@ -1,0 +1,12 @@
+/.venv/
+/data/
+/tmp/
+/private/
+/*.zip
+*.duckdb*
+__pycache__/
+*.py[cod]
+.env*
+.streamlit/secrets.toml
+*.log
+.pytest_cache/
