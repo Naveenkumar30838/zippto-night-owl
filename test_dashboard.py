@@ -33,6 +33,18 @@ def choose(key, option):
     healthy()
 
 
+def reset_overview():
+    at.button[0].click().run()
+    validate_drill(night)
+    # A correct server result can coexist with stale labels in an open browser.
+    # Check the actual Streamlit message sent to each dropdown on reset.
+    assert len(at.selectbox) == 7
+    for control in at.selectbox:
+        assert control.value == control.options[0], control.key
+        assert control.proto.set_value, f"Missing browser reset for {control.key}"
+        assert control.proto.raw_value == control.options[0], control.key
+
+
 night = d[d.band == "Night"]
 validate_drill(night)
 assert round(metrics(night)["Repeat %"], 4) == 85.7159
@@ -49,8 +61,9 @@ choose("detail", "Hour of day")
 validate_drill(selection[selection.store_id == "SHYD01"])
 choose("city", "Mumbai")
 assert at.selectbox(key="store").value == "All stores"
-at.button[0].click().run()
-validate_drill(night)
+choose("trend", "GMV")
+choose("store", "SMUM06")
+reset_overview()
 for level in at.selectbox(key="detail").options:
     choose("detail", level)
     validate_drill(night)
@@ -66,8 +79,8 @@ choose("store", "SMUM06")
 choose("band", "Night · 00–04")
 assert at.selectbox(key="store").value == "All stores"
 validate_drill(night[night.wk == 16])
-at.button[0].click().run()
-validate_drill(night)
+reset_overview()
+print("PASS reset synchronizes all seven browser dropdowns and the night totals")
 print("PASS all seven breakdowns, twelve trend choices, eight weeks, and ineligible-store reset")
 for page in at.radio[0].options:
     at.radio[0].set_value(page).run()

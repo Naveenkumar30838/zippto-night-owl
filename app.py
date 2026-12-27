@@ -136,8 +136,17 @@ def display(frame):
 
 
 def reset():
-    for k in ["city", "band", "week", "arm", "store", "detail", "trend"]:
-        st.session_state.pop(k, None)
+    # Assign each value explicitly so Streamlit updates the browser controls too.
+    # Deleting the keys can reset the metrics while the old labels remain visible.
+    st.session_state.update(
+        city="All cities",
+        band="Night · 00–04",
+        week="All 8 weeks",
+        arm="Both groups",
+        store="All stores",
+        detail="Store",
+        trend="Orders",
+    )
 
 
 def filters():
